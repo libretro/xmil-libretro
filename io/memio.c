@@ -11,6 +11,69 @@
 	UINT8	bankmem[16][0x8000];
 #endif
 
+/* ---- EMM (expansion memory board) ----
+	The stock core leaves ports 0x0d00-0x0dff on the dummy
+	handlers, so the X1 EMM board does not exist. The board
+	interface is:
+	  0x0d00  address bits 0..7   (write; read = current)
+	  0x0d01  address bits 8..15  (write; read = current)
+	  0x0d02  address bits 16..23 (write; read = current)
+	  0x0d03  data: read/write the byte at the address,
+	          then auto-increment the 24-bit address
+	          (sequential access relies on the increment;
+	          writes behave symmetrically).
+	Real boards held at most 320KB each (the upper address
+	value ranges only from 0 to 4) and chained in steps of
+	four ports (board 1 at 0x0d04, board 2 at 0x0d08, ...),
+	so multi-board setups reached about 1MB. The backing
+	store here is 1MB; the address register is 24 bits and
+	wraps inside the store. Content is zeroed on reset
+	(volatile, like real RAM). */
+
+	UINT8	emmmem[0x100000];
+static	UINT32	emmaddr;
+
+void IOOUTCALL emm_o(UINT port, REG8 dat) {
+
+	switch (port & 3) {
+		case 0:
+			emmaddr = (emmaddr & 0xffff00) | dat;
+			break;
+		case 1:
+			emmaddr = (emmaddr & 0xff00ff) | ((UINT32)dat << 8);
+			break;
+		case 2:
+			emmaddr = (emmaddr & 0x00ffff) | ((UINT32)dat << 16);
+			break;
+		default:
+			emmmem[emmaddr & 0xfffff] = dat;
+			emmaddr = (emmaddr + 1) & 0xffffff;
+			break;
+	}
+}
+
+REG8 IOINPCALL emm_i(UINT port) {
+
+	REG8	ret;
+
+	switch (port & 3) {
+		case 0:
+			ret = (REG8)(emmaddr & 0xff);
+			break;
+		case 1:
+			ret = (REG8)((emmaddr >> 8) & 0xff);
+			break;
+		case 2:
+			ret = (REG8)((emmaddr >> 16) & 0xff);
+			break;
+		default:
+			ret = emmmem[emmaddr & 0xfffff];
+			emmaddr = (emmaddr + 1) & 0xffffff;
+			break;
+	}
+	return(ret);
+}
+
 
 void memio_update(void) {
 
@@ -118,6 +181,8 @@ const OEMCHAR	*iplfile;
 #if defined(SUPPORT_BANKMEM)
 	iocore.s.bankmem = 0x78;
 #endif
+	ZeroMemory(emmmem, sizeof(emmmem));		/* EMM is volatile */
+	emmaddr = 0;
 	memio_update();
 }
 
