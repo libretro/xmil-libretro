@@ -187,7 +187,7 @@ static const INITFN initfn[] = {
 			ctc_reset,		dmac_reset,		fdc_reset,
 			memio_reset,	pcg_reset,		ppi_reset,
 			sio_reset,		sndboard_reset,	subcpu_reset,
-			vramio_reset};
+			usart_reset,	vramio_reset};
 
 
 /* ---- */
@@ -217,6 +217,11 @@ void iocore_reset(void) {
 			iocore.f.outfn[i+0x38] = tram_knj_o;
 		}
 	}
+	/* RS-232C interface board (i8251 USART) at ports
+	   0x0c00-0x0c01, installed for every ROM type.
+	   Implementation in usart.c. */
+	iocore.f.inpfn[0x0c] = usart_i;
+	iocore.f.outfn[0x0c] = usart_o;
 #if defined(SUPPORT_TURBOZ)
 	if (pccore.ROM_TYPE >= 3) {
 		iocore.f.inpfn[0x10] = palette_i;
