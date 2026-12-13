@@ -71,10 +71,12 @@ void pccore_initialize(void) {
 	ppi_initialize();
 
 	sndboard_initialize();
+	usart_initialize();
 }
 
 void pccore_deinitialize(void) {
 
+	usart_deinitialize();
 	sndboard_deinitialize();
 	sndctrl_deinitialize();
 

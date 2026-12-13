@@ -1,111 +1,116 @@
+/* ---- i8251 USART: X1 RS-232C interface board (CZ-8RS) ----
+	The CZ-8RS is an expansion-slot card built around an
+	Intel 8251 USART. Its I/O address bits 7-4 and its
+	interrupt vector are set by DIP switches; this model is
+	the card at the 0 setting, decoding:
 
-/* ---- i8251 USART: X1 RS-232C interface board ----
-	The X1 RS-232C interface board (Sharp CZ-8RS; the same
-	interface is built into X1turbo models) is built around
-	an Intel 8251 USART at:
+	  0x0c00  R/W  8251 data
+	  0x0c01  R/W  8251 control (write) / status (read)
+	  0x0c02  W    reset transmit interrupt (IEO)
+	  0x0c03  W    reset receive interrupt (IEO)
+	  0x0c04  W    enable transmit interrupt
+	  0x0c05  W    disable transmit interrupt
+	  0x0c06  W    enable receive interrupt
+	  0x0c07  W    disable receive interrupt
 
-	  0x0c00  data register    (read = received byte,
-	                            write = byte to transmit)
-	  0x0c01  control (write) / status (read)
-	          (the 8251's C/D line is port bit 0; the rest of
-	          the 0x0c page mirrors these two registers)
+	The rest of page 0x0c is left open (reads 0xff).
+	The interrupt registers are latched (and saved in the
+	state) but the card's Z80 daisy-chain interrupt is not
+	raised: its priority and DIP vector are not modelled,
+	so software has to poll the status register.
 
-	Page 0x0c is free in this core for every ROM type: 0x0b
-	is bank memory on turbo-class machines and 0x07 is the
-	OPM when the sound switch is on.
+	This is not the X1turbo's built-in RS-232C port, which
+	is a Z80 SIO at 0x1f90 (io/sio.c).
 
-	Host bridge: when the environment variable XMIL_SERIAL
-	names a character device (in practice the slave side of
-	a PTY whose master a host terminal program holds), the
-	board is wired to it. The device is switched to raw mode
-	so bytes pass untranslated. With XMIL_SERIAL unset the
-	board is present but unconnected: transmissions drain
-	into the void on schedule, RxRDY never sets and the DSR
-	status bit reads 0, and software that never touches
-	the board is unaffected.
+	Host bridge (desktop POSIX builds only): when the
+	environment variable XMIL_SERIAL names a character
+	device (in practice the slave side of a PTY), it is
+	opened once when the core starts and switched to raw
+	mode. With XMIL_SERIAL unset, or on other platforms,
+	the card is present but unconnected: transmissions
+	drain on schedule, RxRDY never sets and DSR reads 0.
+	The device is not touched on reset or state load.
 
-	Baud model: the board's baud-rate generator is taken as
-	a fixed 153,600 Hz TxC/RxC clock, so the mode word's
-	divider gives the nominal baud (x16 -> 9600 baud, the
-	period default). The divider is accepted and honoured
-	in the emulated timing of TxRDY / TxEMPTY (a frame of
-	start + data + parity + stop bits at the nominal baud),
-	but the host side moves bytes as fast as the PTY does:
-	the nominal rate shapes status timing only.
+	Baud model: the card's baud generator is DIP-selected;
+	it is taken as a 153,600 Hz TxC/RxC clock, so the mode
+	word's x16 divider gives 9600 baud. The frame time
+	(start + data + parity + stop bits) paces both
+	directions in emulated CPU clocks: TxRDY / TxEMPTY
+	follow the shift register, and at most one received
+	byte is taken from the host per frame time.
 
 	Register model, following the Intel datasheet:
 	  - after reset (or an internal-reset command) the
 	    first control write is the mode instruction; in
-	    sync mode 1-2 sync characters follow; then control
-	    writes are command instructions.
+	    sync mode one (SCS=1) or two sync characters
+	    follow; then control writes are commands.
 	  - status: TxRDY = transmit holding buffer empty
-	    (the status bit is not gated by TxEN or CTS, per
-	    the datasheet; only the TxRDY pin is), RxRDY =
-	    receive FIFO non-empty while the receiver is
-	    enabled, TxEMPTY = holding buffer and shift
-	    register both empty, PE/OE/FE = latched error
-	    flags (a PTY reports no parity/framing errors, so
-	    only OE can occur, when the receive FIFO overruns),
-	    SYNDET = 0 (async use), DSR = host device attached.
-	  - the transmitter is a holding buffer + shift
-	    register pair: a write fills the buffer, the byte
-	    moves to the shift register when it frees, and
-	    TxEMPTY rises one frame time after the last bit.
-	    Bytes leave for the host when their frame time has
-	    elapsed; if the host is not draining (write would
-	    block) the byte stays in the shift register and
-	    TxEMPTY stays low, as on a real wire.
-	  - command bits honoured: TxEN (writes are ignored
-	    while 0), RxE (receiver enable; while 0 the host
-	    input is simply not read), ER (clear error flags),
-	    IR (internal reset). DTR/RTS/SBRK drive pins this
-	    board does not surface and are accepted silently.
-	    Enter-hunt is accepted (sync mode is modelled only
-	    as far as its setup sequence; the board's working
-	    mode is async). */
+	    (not gated by TxEN/CTS; only the pin is), RxRDY =
+	    receive buffer full while RxE is set, TxEMPTY =
+	    holding buffer and shift register both empty,
+	    PE/OE/FE latched, SYNDET = 0, DSR = host attached.
+	  - receive buffer: one byte, as on the chip. The
+	    host device is read only when the buffer is empty,
+	    so the PTY's own buffer stands in for the far end
+	    and no overrun occurs.
+	  - transmit: a write fills the holding buffer; it
+	    moves to the shift register when that frees and
+	    TxEN is set (data written with TxEN off waits).
+	    A byte goes to the host when its frame time has
+	    elapsed; if the host is not draining, it stays in
+	    the shift register and TxEMPTY stays low.
+	  - commands: TxEN, RxE, ER, IR honoured; DTR, RTS,
+	    SBRK and EH accepted (no pins surfaced). */
 
 #include	"compiler.h"
 #include	"pccore.h"
 #include	"iocore.h"
 #include	"z80core.h"
-#include	<stdio.h>
 #include	<stdlib.h>
-#include	<string.h>
-#if defined(OSDWIN32) || defined(_WIN32)
-#else
+
+#if (defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || \
+	 defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)) && \
+	!defined(__EMSCRIPTEN__) && !defined(VITA) && !defined(__vita__) && \
+	!defined(__SWITCH__) && !defined(_3DS) && !defined(GEKKO) && \
+	!defined(WIIU) && !defined(PSP) && !defined(_EE)
+#define	USART_HOSTBRIDGE
 #include	<fcntl.h>
 #include	<unistd.h>
 #include	<errno.h>
 #include	<termios.h>
 #endif
 
-#define	USART_BAUDCLK	153600		/* fixed TxC/RxC of the board */
-#define	USART_RXFIFO	4096
-#define	USART_RETRY_CLK	2000		/* host-not-draining retry */
+#define	USART_BAUDCLK		153600	/* assumed TxC/RxC of the card */
+#define	USART_RETRY_CLK		2000	/* host-not-draining retry */
 
-typedef struct {
-	UINT8	mode;		/* mode instruction byte */
-	UINT8	cmd;		/* last command instruction byte */
-	UINT8	phase;		/* 0=mode, 1=sync chars, 2=command */
-	UINT8	syncleft;	/* sync characters still expected */
-	UINT8	err;		/* latched PE(08) OE(10) FE(20) */
-	UINT8	rxlast;		/* last byte read (empty-read value) */
-	UINT	txhold;		/* holding buffer (0x100 = empty) */
-	UINT	txshift;	/* shift register (0x100 = empty) */
-	UINT32	txshiftdone;	/* clock when the frame has left */
-	UINT8	rxfifo[USART_RXFIFO];
-	UINT	rxhead;
-	UINT	rxtail;
-} USART;
+#define	USART_EMPTY			0x100	/* txhold/txshift/rxbuf empty */
 
-static	USART	usart;
-static	int	usart_fd = -1;	/* host device, -1 = unconnected */
+enum {
+	USART_ST_TXRDY		= 0x01,
+	USART_ST_RXRDY		= 0x02,
+	USART_ST_TXEMPTY	= 0x04,
+	USART_ST_ERRMASK	= 0x38,		/* PE 08, OE 10, FE 20 */
+	USART_ST_DSR		= 0x80,
 
-/* clocks per transmitted frame at the nominal baud */
+	USART_CMD_TXEN		= 0x01,
+	USART_CMD_RXE		= 0x04,
+	USART_CMD_ER		= 0x10,
+	USART_CMD_IR		= 0x40,
+
+	USART_INT_TX		= 0x01,		/* intena bits */
+	USART_INT_RX		= 0x02
+};
+
+	USART	usart;
+
+#if defined(USART_HOSTBRIDGE)
+static	int		usart_hostfd = -1;	/* -1 = unconnected */
+#endif
+
+/* clocks per frame at the nominal baud */
 static UINT32 usart_frameclk(void) {
 
 	UINT32	clk;
-	UINT32	baud;
 	UINT	bits;
 	UINT	factor;
 
@@ -115,124 +120,127 @@ static UINT32 usart_frameclk(void) {
 	}
 	switch (usart.mode & 3) {
 		case 1:	factor = 1; break;
-		case 2:	factor = 16; break;
 		case 3:	factor = 64; break;
-		default: factor = 16; break;	/* sync: not timed */
+		default: factor = 16; break;	/* x16; sync: not timed */
 	}
-	baud = USART_BAUDCLK / factor;
-	if (baud == 0) {
-		baud = 1;
-	}
-	bits = 1					/* start */
+	bits = 1							/* start */
 	     + 5 + ((usart.mode >> 2) & 3)		/* data 5..8 */
-	     + ((usart.mode & 0x10) ? 1 : 0);		/* parity */
-	/* stop bits: mode 00=invalid (count 1), 01=1, 10=1.5,
-	   11=2; 1.5 is rounded up to 2 in whole-bit accounting,
-	   which only shifts TxEMPTY by half a bit time. */
+	     + ((usart.mode & 0x10) ? 1 : 0);	/* parity */
+	/* stop: 00 invalid (1), 01 = 1, 10 = 1.5, 11 = 2;
+	   1.5 rounds up to 2 (half a bit on TxEMPTY). */
 	bits += (((usart.mode >> 6) & 3) >= 2) ? 2 : 1;
-	return((clk * bits) / baud);	/* clk*bits <= ~5.2e7 */
+	/* clk <= 20MHz, bits <= 12: clk * bits < 2^32 */
+	return((clk * bits) / (USART_BAUDCLK / factor));
 }
 
-static int usart_rxcount(void) {
-
-	return((int)((usart.rxhead + USART_RXFIFO - usart.rxtail)
-			% USART_RXFIFO));
-}
-
-/* Move bytes between the chip model and the host device.
-   Called on every register access: the guest polls the
-   status register in its wait loops, which is exactly
-   when a real board's wires would be moving. */
+/* Move bytes between the chip and the host device. Called
+   on every register access: the guest polls the status
+   register in its wait loops, which is when a real card's
+   wires would be moving. Host syscalls are bounded to one
+   per frame time in each direction. */
 static void usart_pump(void) {
 
 	UINT32	now;
-#if !defined(OSDWIN32) && !defined(_WIN32)
-	UINT8	buf[512];
+#if defined(USART_HOSTBRIDGE)
+	UINT8	b;
 	ssize_t	n;
-	ssize_t	i;
 #endif
 
 	now = (UINT32)CPU_CLOCKCOUNT;
 
 	/* transmitter: retire frames whose time has come */
-	while (1) {
-		if (usart.txshift & 0x100) {
-			break;				/* shift empty */
+	while (!(usart.txshift & USART_EMPTY)) {
+		if ((SINT32)(now - usart.txdone) < 0) {
+			break;							/* still sending */
 		}
-		if ((SINT32)(now - usart.txshiftdone) < 0) {
-			break;				/* still sending */
-		}
-#if !defined(OSDWIN32) && !defined(_WIN32)
-		if (usart_fd >= 0) {
-			UINT8	b = (UINT8)usart.txshift;
-			n = write(usart_fd, &b, 1);
-			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-				usart.txshiftdone = now + USART_RETRY_CLK;
+#if defined(USART_HOSTBRIDGE)
+		if (usart_hostfd >= 0) {
+			b = (UINT8)usart.txshift;
+			n = write(usart_hostfd, &b, 1);
+			if ((n < 0) &&
+				((errno == EAGAIN) || (errno == EWOULDBLOCK) ||
+				 (errno == EINTR))) {
+				usart.txdone = now + USART_RETRY_CLK;
 				break;
 			}
-			/* other errors: the byte is gone, as it would
-			   be on a wire whose far end vanished */
+			/* other errors: the byte is gone, as on a
+			   wire whose far end vanished */
 		}
 #endif
-		usart.txshift = 0x100;
-		if (!(usart.txhold & 0x100)) {
+		usart.txshift = USART_EMPTY;
+		if ((!(usart.txhold & USART_EMPTY)) &&
+			(usart.cmd & USART_CMD_TXEN)) {
 			usart.txshift = usart.txhold;
-			usart.txhold = 0x100;
-			usart.txshiftdone = now + usart_frameclk();
+			usart.txhold = USART_EMPTY;
+			usart.txdone += usart_frameclk();
+			if ((SINT32)(now - usart.txdone) > 0) {
+				usart.txdone = now + usart_frameclk();
+			}
 		}
 	}
+	/* held byte waiting for the shift register (TxEN was
+	   off, or the shift register drained earlier) */
+	if ((usart.txshift & USART_EMPTY) &&
+		(!(usart.txhold & USART_EMPTY)) &&
+		(usart.cmd & USART_CMD_TXEN)) {
+		usart.txshift = usart.txhold;
+		usart.txhold = USART_EMPTY;
+		usart.txdone = now + usart_frameclk();
+	}
 
-	/* receiver: pull whatever the host has sent */
-#if !defined(OSDWIN32) && !defined(_WIN32)
-	if ((usart_fd >= 0) && (usart.cmd & 0x04)) {	/* RxE */
-		while (1) {
-			n = read(usart_fd, buf, sizeof(buf));
-			if (n <= 0) {
-				break;
-			}
-			for (i = 0; i < n; i++) {
-				UINT	next = (usart.rxhead + 1) % USART_RXFIFO;
-				if (next == usart.rxtail) {
-					usart.err |= 0x10;	/* OE */
-					continue;
-				}
-				usart.rxfifo[usart.rxhead] = buf[i];
-				usart.rxhead = next;
-			}
-			if (n < (ssize_t)sizeof(buf)) {
-				break;
-			}
+	/* receiver: one byte per frame time into the buffer */
+#if defined(USART_HOSTBRIDGE)
+	if ((usart_hostfd >= 0) && (usart.cmd & USART_CMD_RXE) &&
+		(usart.rxbuf & USART_EMPTY) &&
+		((SINT32)(now - usart.rxnext) >= 0)) {
+		usart.rxnext = now + usart_frameclk();
+		n = read(usart_hostfd, &b, 1);
+		if (n == 1) {
+			usart.rxbuf = b;
 		}
 	}
 #endif
 }
 
-static void usart_open(void) {
+void usart_initialize(void) {
 
-#if !defined(OSDWIN32) && !defined(_WIN32)
-	const char	*path;
+#if defined(USART_HOSTBRIDGE)
+	const char		*path;
 	struct termios	tio;
 
-	if (usart_fd >= 0) {
-		close(usart_fd);
-		usart_fd = -1;
-	}
+	usart_deinitialize();
 	path = getenv("XMIL_SERIAL");
 	if ((path == NULL) || (path[0] == '\0')) {
 		return;
 	}
-	usart_fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
-	if (usart_fd < 0) {
+	usart_hostfd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+	if (usart_hostfd < 0) {
 		return;
 	}
-	if (isatty(usart_fd) && (tcgetattr(usart_fd, &tio) == 0)) {
-		cfmakeraw(&tio);
-		tcsetattr(usart_fd, TCSANOW, &tio);
+	if (isatty(usart_hostfd) && (tcgetattr(usart_hostfd, &tio) == 0)) {
+		/* raw mode, spelled out (cfmakeraw is not POSIX) */
+		tio.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP |
+						 INLCR | IGNCR | ICRNL | IXON);
+		tio.c_oflag &= ~OPOST;
+		tio.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+		tio.c_cflag &= ~(CSIZE | PARENB);
+		tio.c_cflag |= CS8;
+		tcsetattr(usart_hostfd, TCSANOW, &tio);
 	}
 #endif
 }
 
-void usart_reset(void) {
+void usart_deinitialize(void) {
+
+#if defined(USART_HOSTBRIDGE)
+	if (usart_hostfd >= 0) {
+		close(usart_hostfd);
+		usart_hostfd = -1;
+	}
+#endif
+}
+
+static void usart_chipreset(void) {
 
 	usart.mode = 0;
 	usart.cmd = 0;
@@ -240,41 +248,48 @@ void usart_reset(void) {
 	usart.syncleft = 0;
 	usart.err = 0;
 	usart.rxlast = 0;
-	usart.txhold = 0x100;
-	usart.txshift = 0x100;
-	usart.txshiftdone = 0;
-	usart.rxhead = 0;
-	usart.rxtail = 0;
-	usart_open();
+	usart.txhold = USART_EMPTY;
+	usart.txshift = USART_EMPTY;
+	usart.rxbuf = USART_EMPTY;
+}
+
+void usart_reset(void) {
+
+	usart_chipreset();
+	usart.intena = 0;
+	usart.txdone = 0;
+	usart.rxnext = 0;
 }
 
 static REG8 usart_status(void) {
 
-	REG8	ret = 0;
+	REG8	ret;
 
-	if (usart.txhold & 0x100) {
-		ret |= 0x01;				/* TxRDY */
+	ret = 0;
+	if (usart.txhold & USART_EMPTY) {
+		ret |= USART_ST_TXRDY;
 	}
-	if ((usart.cmd & 0x04) && (usart_rxcount() > 0)) {
-		ret |= 0x02;				/* RxRDY */
+	if ((usart.cmd & USART_CMD_RXE) && (!(usart.rxbuf & USART_EMPTY))) {
+		ret |= USART_ST_RXRDY;
 	}
-	if ((usart.txhold & 0x100) && (usart.txshift & 0x100)) {
-		ret |= 0x04;				/* TxEMPTY */
+	if ((usart.txhold & USART_EMPTY) && (usart.txshift & USART_EMPTY)) {
+		ret |= USART_ST_TXEMPTY;
 	}
-	ret |= usart.err & 0x38;			/* PE/OE/FE */
-	if (usart_fd >= 0) {
-		ret |= 0x80;				/* DSR */
+	ret |= usart.err & USART_ST_ERRMASK;
+#if defined(USART_HOSTBRIDGE)
+	if (usart_hostfd >= 0) {
+		ret |= USART_ST_DSR;
 	}
+#endif
 	return(ret);
 }
 
 static void usart_ctrl(REG8 dat) {
 
-	if (usart.phase == 0) {				/* mode */
+	if (usart.phase == 0) {						/* mode */
 		usart.mode = dat;
-		usart.err = 0;
-		if ((dat & 3) == 0) {			/* sync mode */
-			usart.syncleft = (dat & 0x40) ? 1 : 2;
+		if ((dat & 3) == 0) {					/* sync mode */
+			usart.syncleft = (dat & 0x80) ? 1 : 2;	/* SCS */
 			usart.phase = 1;
 		}
 		else {
@@ -282,65 +297,72 @@ static void usart_ctrl(REG8 dat) {
 		}
 		return;
 	}
-	if (usart.phase == 1) {				/* sync chars */
+	if (usart.phase == 1) {						/* sync chars */
 		if (--usart.syncleft == 0) {
 			usart.phase = 2;
 		}
 		return;
 	}
-	/* command instruction */
-	if (dat & 0x40) {				/* IR */
-		usart.mode = 0;
-		usart.cmd = 0;
-		usart.phase = 0;
-		usart.err = 0;
-		usart.txhold = 0x100;
-		usart.txshift = 0x100;
-		usart.rxhead = 0;
-		usart.rxtail = 0;
+	if (dat & USART_CMD_IR) {					/* internal reset */
+		usart_chipreset();
 		return;
 	}
 	usart.cmd = dat;
-	if (dat & 0x10) {				/* ER */
+	if (dat & USART_CMD_ER) {
 		usart.err = 0;
 	}
 }
 
 void IOOUTCALL usart_o(UINT port, REG8 dat) {
 
+	if (port & 0xf8) {
+		return;									/* not decoded */
+	}
 	usart_pump();
-	if (port & 1) {
-		usart_ctrl(dat);
-		return;
+	switch (port & 7) {
+		case 0:									/* data */
+			if (usart.txhold & USART_EMPTY) {
+				usart.txhold = dat;
+				usart_pump();				/* to the shift reg */
+			}
+			/* a write while the holding buffer is full is
+			   lost, as on the chip */
+			break;
+
+		case 1:
+			usart_ctrl(dat);
+			usart_pump();					/* TxEN may release */
+			break;
+
+		case 4:	usart.intena |= USART_INT_TX;	break;
+		case 5:	usart.intena &= ~USART_INT_TX;	break;
+		case 6:	usart.intena |= USART_INT_RX;	break;
+		case 7:	usart.intena &= ~USART_INT_RX;	break;
+
+		default:								/* 2, 3: IEO reset */
+			break;
 	}
-	/* data write */
-	if (!(usart.cmd & 0x01)) {			/* TxEN */
-		return;
-	}
-	if (usart.txhold & 0x100) {
-		if (usart.txshift & 0x100) {
-			usart.txshift = dat;
-			usart.txshiftdone = (UINT32)CPU_CLOCKCOUNT
-					  + usart_frameclk();
-		}
-		else {
-			usart.txhold = dat;
-		}
-	}
-	/* a write while the holding buffer is full is lost,
-	   as on the real chip */
 }
 
 REG8 IOINPCALL usart_i(UINT port) {
 
-	usart_pump();
-	if (port & 1) {
-		return(usart_status());
+	if (port & 0xf8) {
+		return(0xff);							/* not decoded */
 	}
-	/* data read */
-	if (usart_rxcount() > 0) {
-		usart.rxlast = usart.rxfifo[usart.rxtail];
-		usart.rxtail = (usart.rxtail + 1) % USART_RXFIFO;
+	switch (port & 7) {
+		case 0:
+			usart_pump();
+			if (!(usart.rxbuf & USART_EMPTY)) {
+				usart.rxlast = (UINT8)usart.rxbuf;
+				usart.rxbuf = USART_EMPTY;
+			}
+			return(usart.rxlast);
+
+		case 1:
+			usart_pump();
+			return(usart_status());
+
+		default:								/* write-only */
+			return(0xff);
 	}
-	return(usart.rxlast);
 }

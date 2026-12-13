@@ -217,9 +217,8 @@ void iocore_reset(void) {
 			iocore.f.outfn[i+0x38] = tram_knj_o;
 		}
 	}
-	/* RS-232C interface board (i8251 USART) at ports
-	   0x0c00-0x0c01, installed for every ROM type.
-	   Implementation in usart.c. */
+	/* CZ-8RS RS-232C card (i8251 USART) at 0x0c00-0x0c07,
+	   installed for every ROM type. See usart.c. */
 	iocore.f.inpfn[0x0c] = usart_i;
 	iocore.f.outfn[0x0c] = usart_o;
 #if defined(SUPPORT_TURBOZ)
